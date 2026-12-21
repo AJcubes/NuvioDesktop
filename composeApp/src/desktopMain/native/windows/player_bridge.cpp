@@ -173,7 +173,13 @@ struct NuvioSmtcSession {
         if (!classId.handle) return;
 
         void *interop = nullptr;
-        if (FAILED(roGetFactory(classId.handle, kInteropIid, &interop)) || !interop) return;
+        HRESULT hrFactory = roGetFactory(classId.handle, kInteropIid, &interop);
+        if (FAILED(hrFactory) || !interop) {
+            wchar_t buf[160];
+            swprintf_s(buf, L"[NuvioSmtc] RoGetActivationFactory failed hr=0x%08X\n", static_cast<unsigned>(hrFactory));
+            OutputDebugStringW(buf);
+            return;
+        }
 
         // vtable[6] of IInspectable-derived ISMTInterop is GetForWindow(HWND, REFIID, void**)
         using GetForWindowFn = HRESULT(__stdcall *)(void *, HWND, const GUID &, void **);
@@ -183,14 +189,21 @@ struct NuvioSmtcSession {
             0x99404FC6, 0x8197, 0x42A0, {0x81, 0x65, 0x52, 0x59, 0xA4, 0xD1, 0xE7, 0x72}
         };
         void *ctrl = nullptr;
-        if (SUCCEEDED(getForWindow(interop, root, kSmtcIid, &ctrl)) && ctrl) {
+        HRESULT hrGet = getForWindow(interop, root, kSmtcIid, &ctrl);
+        if (SUCCEEDED(hrGet) && ctrl) {
             smtcInterop = interop;
             smtc = ctrl;
             initialized = true;
             setEnabled(true);
             setButtonStates(true, true);
             attachButtonHandler();
+            wchar_t buf[160];
+            swprintf_s(buf, L"[NuvioSmtc] bound root=0x%p smtc=0x%p\n", root, ctrl);
+            OutputDebugStringW(buf);
         } else {
+            wchar_t buf[160];
+            swprintf_s(buf, L"[NuvioSmtc] GetForWindow failed root=0x%p hr=0x%08X\n", root, static_cast<unsigned>(hrGet));
+            OutputDebugStringW(buf);
             auto iunkVtbl = *reinterpret_cast<void ***>(interop);
             reinterpret_cast<ULONG(__stdcall *)(void *)>(iunkVtbl[2])(interop);
         }
