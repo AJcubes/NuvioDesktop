@@ -188,6 +188,8 @@ struct NuvioSmtcSession {
             smtc = ctrl;
             initialized = true;
             setEnabled(true);
+            setButtonStates(true, true);
+            attachButtonHandler();
         } else {
             auto iunkVtbl = *reinterpret_cast<void ***>(interop);
             reinterpret_cast<ULONG(__stdcall *)(void *)>(iunkVtbl[2])(interop);
@@ -210,7 +212,145 @@ struct NuvioSmtcSession {
         reinterpret_cast<PutStatusFn>(vtbl[23])(smtc, status);
     }
 
+    using EventRegistrationTokenValue = int64_t;
+    void *buttonHandler = nullptr;
+    EventRegistrationTokenValue buttonToken = {};
+    bool hasButtonToken = false;
+    void *ownerPlayer = nullptr;
+    void (*buttonCallback)(void *owner, int button) = nullptr;
+
+    struct ButtonPressedHandler {
+        void **lpVtbl;
+        std::atomic<ULONG> refCount{1};
+        void *owner;
+        void (*callback)(void *owner, int button);
+
+        static HRESULT __stdcall QueryInterface(ButtonPressedHandler *self, const GUID &riid, void **ppv) {
+            if (!ppv) return E_POINTER;
+            static const GUID kIUnknown = {0x00000000, 0x0000, 0x0000, {0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46}};
+            static const GUID kIAgileObject = {0x94EA2B94, 0xE9CC, 0x49E0, {0xC0,0xFF,0xEE,0x64,0xCA,0xC8,0xF5,0xB5}};
+            // ITypedEventHandler<SystemMediaTransportControls*, SystemMediaTransportControlsButtonPressedEventArgs*>
+            static const GUID kHandlerIid = {0xD55F03D7, 0x2152, 0x45B2, {0xA1,0x67,0x22,0x52,0xE1,0xA2,0xCD,0x20}};
+            if (IsEqualGUID(riid, kIUnknown) || IsEqualGUID(riid, kIAgileObject) || IsEqualGUID(riid, kHandlerIid)) {
+                *ppv = self;
+                AddRef(self);
+                return S_OK;
+            }
+            *ppv = nullptr;
+            return E_NOINTERFACE;
+        }
+        static ULONG __stdcall AddRef(ButtonPressedHandler *self) {
+            return self->refCount.fetch_add(1, std::memory_order_acq_rel) + 1;
+        }
+        static ULONG __stdcall Release(ButtonPressedHandler *self) {
+            ULONG next = self->refCount.fetch_sub(1, std::memory_order_acq_rel) - 1;
+            if (next == 0) delete self;
+            return next;
+        }
+        static HRESULT __stdcall Invoke(ButtonPressedHandler *self, void *sender, void *args) {
+            (void)sender;
+            int button = -1;
+            if (args) {
+                auto argsVtbl = *reinterpret_cast<void ***>(args);
+                using GetButtonFn = HRESULT(__stdcall *)(void *, int *);
+                // ISystemMediaTransportControlsButtonPressedEventArgs::get_Button is vtable[6]
+                reinterpret_cast<GetButtonFn>(argsVtbl[6])(args, &button);
+            }
+            if (self->callback && self->owner) {
+                self->callback(self->owner, button);
+            }
+            return S_OK;
+        }
+    };
+
+    void bindCallback(void *owner, void (*callback)(void *owner, int button)) {
+        ownerPlayer = owner;
+        buttonCallback = callback;
+        if (smtc && !hasButtonToken) {
+            attachButtonHandler();
+        }
+    }
+
+    void attachButtonHandler() {
+        if (!smtc || hasButtonToken || !buttonCallback) return;
+        static void *vtable[4] = {
+            reinterpret_cast<void *>(&ButtonPressedHandler::QueryInterface),
+            reinterpret_cast<void *>(&ButtonPressedHandler::AddRef),
+            reinterpret_cast<void *>(&ButtonPressedHandler::Release),
+            reinterpret_cast<void *>(&ButtonPressedHandler::Invoke),
+        };
+        auto *handler = new ButtonPressedHandler{vtable, 1, ownerPlayer, buttonCallback};
+        auto vtbl = *reinterpret_cast<void ***>(smtc);
+        // ISystemMediaTransportControls::add_ButtonPressed is vtable[19] in WinRT ABI
+        using AddButtonFn = HRESULT(__stdcall *)(void *, void *, EventRegistrationTokenValue *);
+        EventRegistrationTokenValue token{};
+        HRESULT hr = reinterpret_cast<AddButtonFn>(vtbl[19])(smtc, handler, &token);
+        if (SUCCEEDED(hr)) {
+            buttonHandler = handler;
+            buttonToken = token;
+            hasButtonToken = true;
+        } else {
+            ButtonPressedHandler::Release(handler);
+        }
+    }
+
+    void setButtonStates(bool playEnabled, bool pauseEnabled) {
+        if (!smtc) return;
+        auto vtbl = *reinterpret_cast<void ***>(smtc);
+        using PutBoolFn = HRESULT(__stdcall *)(void *, boolean);
+        // put_IsPlayEnabled = vtable[15], put_IsPauseEnabled = vtable[17]
+        reinterpret_cast<PutBoolFn>(vtbl[15])(smtc, playEnabled ? 1 : 0);
+        reinterpret_cast<PutBoolFn>(vtbl[17])(smtc, pauseEnabled ? 1 : 0);
+    }
+
+    void updateMetadata(const std::string &title, const std::string &subtitle) {
+        if (!smtc) return;
+        auto vtbl = *reinterpret_cast<void ***>(smtc);
+        using GetUpdaterFn = HRESULT(__stdcall *)(void *, void **);
+        void *updater = nullptr;
+        // get_DisplayUpdater = vtable[24]
+        if (FAILED(reinterpret_cast<GetUpdaterFn>(vtbl[24])(smtc, &updater)) || !updater) return;
+        auto upVtbl = *reinterpret_cast<void ***>(updater);
+        using PutTypeFn = HRESULT(__stdcall *)(void *, int);
+        // put_Type = vtable[7], MediaPlaybackType::Video = 2
+        reinterpret_cast<PutTypeFn>(upVtbl[7])(updater, 2);
+
+        using GetVideoPropsFn = HRESULT(__stdcall *)(void *, void **);
+        void *videoProps = nullptr;
+        // get_VideoProperties = vtable[11]
+        if (SUCCEEDED(reinterpret_cast<GetVideoPropsFn>(upVtbl[11])(updater, &videoProps)) && videoProps) {
+            auto vpVtbl = *reinterpret_cast<void ***>(videoProps);
+            using PutStrFn = HRESULT(__stdcall *)(void *, HSTRING);
+            std::wstring wTitle(title.begin(), title.end());
+            std::wstring wSub(subtitle.begin(), subtitle.end());
+            NuvioHString hTitle(wTitle.c_str());
+            NuvioHString hSub(wSub.c_str());
+            if (hTitle.handle) reinterpret_cast<PutStrFn>(vpVtbl[7])(videoProps, hTitle.handle);   // put_Title
+            if (hSub.handle) reinterpret_cast<PutStrFn>(vpVtbl[9])(videoProps, hSub.handle);       // put_Subtitle
+            auto vpIunk = *reinterpret_cast<void ***>(videoProps);
+            reinterpret_cast<ULONG(__stdcall *)(void *)>(vpIunk[2])(videoProps);
+        }
+
+        using UpdateFn = HRESULT(__stdcall *)(void *);
+        // Update = vtable[17]
+        reinterpret_cast<UpdateFn>(upVtbl[17])(updater);
+        auto upIunk = *reinterpret_cast<void ***>(updater);
+        reinterpret_cast<ULONG(__stdcall *)(void *)>(upIunk[2])(updater);
+    }
+
     void release() {
+        if (smtc && hasButtonToken) {
+            auto vtbl = *reinterpret_cast<void ***>(smtc);
+            using RemoveButtonFn = HRESULT(__stdcall *)(void *, EventRegistrationTokenValue);
+            // remove_ButtonPressed = vtable[20]
+            reinterpret_cast<RemoveButtonFn>(vtbl[20])(smtc, buttonToken);
+            hasButtonToken = false;
+            buttonToken = {};
+        }
+        if (buttonHandler) {
+            ButtonPressedHandler::Release(static_cast<ButtonPressedHandler *>(buttonHandler));
+            buttonHandler = nullptr;
+        }
         if (smtc) {
             setPlaybackStatus(0);
             auto vtbl = *reinterpret_cast<void ***>(smtc);
@@ -1263,7 +1403,12 @@ public:
     }
 
     void setPaused(bool paused) {
+        smtcSession.bindCallback(this, [](void *owner, int button) {
+            auto *self = static_cast<WindowsMpvWebPlayer *>(owner);
+            if (self) self->onSmtcButtonPressed(button);
+        });
         smtcSession.ensureForWindow(containerHwnd ? containerHwnd : hostHwnd);
+        smtcSession.setButtonStates(true, true);
         smtcSession.setPlaybackStatus(paused ? 4 : 3);
         std::lock_guard<std::mutex> lock(mpvMutex);
         if (!mpv) return;
@@ -2350,6 +2495,19 @@ private:
         return env;
     }
 
+    void onSmtcButtonPressed(int button) {
+        // SystemMediaTransportControlsButton: Play=0, Pause=1, Stop=2, Record=3, FastForward=4, Rewind=5, Next=6, Previous=7
+        if (button == 0) {
+            setPaused(false);
+            sendPlayerEvent("keyboardToggle", 0.0);
+        } else if (button == 1) {
+            setPaused(true);
+            sendPlayerEvent("keyboardToggle", 0.0);
+        } else if (button == 2) {
+            setPaused(true);
+        }
+    }
+
     void sendPlayerEvent(const std::string &type, double value) {
         if (!eventSink || !eventMethod) return;
         bool didAttach = false;
@@ -2635,9 +2793,13 @@ inline void setWindowsMediaMetadataForPlayer(
 ) {
     if (!player) return;
     HWND target = player->containerHwnd ? player->containerHwnd : player->hostHwnd;
+    player->smtcSession.bindCallback(player.get(), [](void *owner, int button) {
+        auto *self = static_cast<WindowsMpvWebPlayer *>(owner);
+        if (self) self->onSmtcButtonPressed(button);
+    });
     player->smtcSession.ensureForWindow(target);
-    (void)title;
-    (void)subtitle;
+    player->smtcSession.setButtonStates(true, true);
+    player->smtcSession.updateMetadata(title, subtitle);
 }
 
 LRESULT CALLBACK messageWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
