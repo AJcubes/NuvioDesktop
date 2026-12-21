@@ -452,7 +452,7 @@ internal class NativePlayerController(
                         applyRememberedVolume()
                         updateControls(controlsState)
                         setResizeMode(rememberedResizeMode)
-                        if (currentNowPlayingTitle.isNotEmpty() || currentArtworkUrl.isNotEmpty()) {
+                        if (currentNowPlayingTitle.isNotEmpty() || currentNowPlayingSubtitle.isNotEmpty() || currentArtworkUrl.isNotEmpty()) {
                             setNowPlayingMetadata(currentNowPlayingTitle, currentNowPlayingSubtitle, currentArtworkUrl)
                         }
                         applyPendingSubtitleSettings()
@@ -602,17 +602,26 @@ internal class NativePlayerController(
     }
 
     fun setNowPlayingMetadata(title: String?, subtitle: String?, artworkUrl: String?) {
-        if (DesktopHostOs.current != DesktopHostOs.MACOS) return
+        val os = DesktopHostOs.current
+        if (os != DesktopHostOs.MACOS && os != DesktopHostOs.WINDOWS) return
         currentNowPlayingTitle = title.orEmpty()
         currentNowPlayingSubtitle = subtitle.orEmpty()
         currentArtworkUrl = artworkUrl.orEmpty()
         handle.takeIf { it != 0L }?.let { current ->
-            NativePlayerBridge.setNowPlayingMetadata(
-                current,
-                currentNowPlayingTitle,
-                currentNowPlayingSubtitle,
-                currentArtworkUrl,
-            )
+            if (os == DesktopHostOs.MACOS) {
+                NativePlayerBridge.setNowPlayingMetadata(
+                    current,
+                    currentNowPlayingTitle,
+                    currentNowPlayingSubtitle,
+                    currentArtworkUrl,
+                )
+            } else {
+                NativePlayerBridge.setWindowsMediaMetadata(
+                    current,
+                    currentNowPlayingTitle,
+                    currentNowPlayingSubtitle,
+                )
+            }
         }
     }
 

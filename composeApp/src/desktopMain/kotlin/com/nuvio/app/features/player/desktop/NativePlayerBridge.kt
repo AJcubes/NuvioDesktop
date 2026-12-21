@@ -74,6 +74,8 @@ internal object NativePlayerBridge {
 
     /** macOS only: title, episode line, and poster for the system now-playing widget (Control Center). */
     external fun setNowPlayingMetadata(handle: Long, title: String, subtitle: String, artworkUrl: String)
+    /** Windows only: title and subtitle for System Media Transport Controls (SMTC). */
+    external fun setWindowsMediaMetadata(handle: Long, title: String, subtitle: String)
     external fun requestFocus(handle: Long)
     external fun beginWindowDrag(handle: Long)
     external fun setWindowResizable(windowHwnd: Long, enabled: Boolean)

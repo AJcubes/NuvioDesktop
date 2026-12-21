@@ -110,6 +110,128 @@ struct BorderlessFullscreenState {
 std::mutex gBorderlessFullscreenMutex;
 std::unordered_map<HWND, BorderlessFullscreenState> gBorderlessFullscreenStates;
 
+namespace {
+
+struct NuvioHString {
+    HSTRING handle = nullptr;
+    using CreateFn = HRESULT(__stdcall *)(const wchar_t *, UINT32, HSTRING *);
+    using DeleteFn = HRESULT(__stdcall *)(HSTRING);
+
+    static HMODULE combase() {
+        return GetModuleHandleW(L"combase.dll");
+    }
+
+    explicit NuvioHString(const wchar_t *text) {
+        auto mod = combase();
+        if (!mod || !text) return;
+        auto createFn = reinterpret_cast<CreateFn>(GetProcAddress(mod, "WindowsCreateString"));
+        if (createFn) {
+            createFn(text, static_cast<UINT32>(wcslen(text)), &handle);
+        }
+    }
+
+    ~NuvioHString() {
+        if (!handle) return;
+        auto mod = combase();
+        if (!mod) return;
+        auto deleteFn = reinterpret_cast<DeleteFn>(GetProcAddress(mod, "WindowsDeleteString"));
+        if (deleteFn) deleteFn(handle);
+    }
+
+    NuvioHString(const NuvioHString &) = delete;
+    NuvioHString &operator=(const NuvioHString &) = delete;
+};
+
+// Minimal ABI wrapper for SystemMediaTransportControlsInterop (dynamic RoGetActivationFactory).
+struct NuvioSmtcSession {
+    using RoGetActivationFactoryFn = HRESULT(__stdcall *)(HSTRING, const GUID &, void **);
+    void *smtcInterop = nullptr;
+    void *smtc = nullptr;
+    HWND boundWindow = nullptr;
+    bool initialized = false;
+
+    void ensureForWindow(HWND hwnd) {
+        if (!hwnd) return;
+        HWND root = GetAncestor(hwnd, GA_ROOT);
+        if (!root) root = hwnd;
+        if (initialized && boundWindow == root) return;
+        release();
+        boundWindow = root;
+
+        HMODULE mod = LoadLibraryW(L"combase.dll");
+        if (!mod) return;
+        auto roGetFactory = reinterpret_cast<RoGetActivationFactoryFn>(
+            GetProcAddress(mod, "RoGetActivationFactory")
+        );
+        if (!roGetFactory) return;
+
+        // IID_ISystemMediaTransportControlsInterop = {C0AB7700-2174-447D-B19E-06972C6E7FF2}
+        static const GUID kInteropIid = {
+            0xC0AB7700, 0x2174, 0x447D, {0xB1, 0x9E, 0x06, 0x97, 0x2C, 0x6E, 0x7F, 0xF2}
+        };
+        NuvioHString classId(L"Windows.Media.SystemMediaTransportControls");
+        if (!classId.handle) return;
+
+        void *interop = nullptr;
+        if (FAILED(roGetFactory(classId.handle, kInteropIid, &interop)) || !interop) return;
+
+        // vtable[6] of IInspectable-derived ISMTInterop is GetForWindow(HWND, REFIID, void**)
+        using GetForWindowFn = HRESULT(__stdcall *)(void *, HWND, const GUID &, void **);
+        auto vtbl = *reinterpret_cast<void ***>(interop);
+        auto getForWindow = reinterpret_cast<GetForWindowFn>(vtbl[6]);
+        static const GUID kSmtcIid = {
+            0x99404FC6, 0x8197, 0x42A0, {0x81, 0x65, 0x52, 0x59, 0xA4, 0xD1, 0xE7, 0x72}
+        };
+        void *ctrl = nullptr;
+        if (SUCCEEDED(getForWindow(interop, root, kSmtcIid, &ctrl)) && ctrl) {
+            smtcInterop = interop;
+            smtc = ctrl;
+            initialized = true;
+            setEnabled(true);
+        } else {
+            auto iunkVtbl = *reinterpret_cast<void ***>(interop);
+            reinterpret_cast<ULONG(__stdcall *)(void *)>(iunkVtbl[2])(interop);
+        }
+    }
+
+    void setEnabled(bool enabled) {
+        if (!smtc) return;
+        // ISystemMediaTransportControls::put_IsEnabled is vtable[13] in WinRT ABI
+        using PutBoolFn = HRESULT(__stdcall *)(void *, boolean);
+        auto vtbl = *reinterpret_cast<void ***>(smtc);
+        reinterpret_cast<PutBoolFn>(vtbl[13])(smtc, enabled ? 1 : 0);
+    }
+
+    void setPlaybackStatus(int status) {
+        if (!smtc) return;
+        // put_PlaybackStatus is vtable[23] in WinRT ABI (0=Closed,1=Changing,2=Stopped,3=Playing,4=Paused)
+        using PutStatusFn = HRESULT(__stdcall *)(void *, int);
+        auto vtbl = *reinterpret_cast<void ***>(smtc);
+        reinterpret_cast<PutStatusFn>(vtbl[23])(smtc, status);
+    }
+
+    void release() {
+        if (smtc) {
+            setPlaybackStatus(0);
+            auto vtbl = *reinterpret_cast<void ***>(smtc);
+            reinterpret_cast<ULONG(__stdcall *)(void *)>(vtbl[2])(smtc);
+            smtc = nullptr;
+        }
+        if (smtcInterop) {
+            auto vtbl = *reinterpret_cast<void ***>(smtcInterop);
+            reinterpret_cast<ULONG(__stdcall *)(void *)>(vtbl[2])(smtcInterop);
+            smtcInterop = nullptr;
+        }
+        initialized = false;
+        boundWindow = nullptr;
+    }
+
+    ~NuvioSmtcSession() { release(); }
+};
+
+} // namespace
+
+
 // Remembered so the dark chrome can be restored after leaving borderless fullscreen:
 // re-adding WS_CAPTION otherwise flashes a default white title bar.
 struct DwmChromeColors {
@@ -965,6 +1087,7 @@ public:
     }
 
     void shutdown() {
+        smtcSession.release();
         if (shuttingDown.exchange(true)) {
             return;
         }
@@ -1140,6 +1263,8 @@ public:
     }
 
     void setPaused(bool paused) {
+        smtcSession.ensureForWindow(containerHwnd ? containerHwnd : hostHwnd);
+        smtcSession.setPlaybackStatus(paused ? 4 : 3);
         std::lock_guard<std::mutex> lock(mpvMutex);
         if (!mpv) return;
         int flag = paused ? 1 : 0;
@@ -1473,6 +1598,7 @@ private:
     HWND hostHwnd = nullptr;
     HWND containerHwnd = nullptr;
     HWND messageHwnd = nullptr;
+    NuvioSmtcSession smtcSession;
     DWORD uiThreadId = 0;
     bool didOleInitialize = false;
     std::thread uiThread;
@@ -1526,6 +1652,7 @@ private:
 
     friend LRESULT CALLBACK messageWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
     friend LRESULT CALLBACK containerWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
+    friend void setWindowsMediaMetadataForPlayer(const std::shared_ptr<WindowsMpvWebPlayer> &player, const std::string &title, const std::string &subtitle);
 
     void runNativeUiThread(
         std::string sourceUrl,
@@ -2677,6 +2804,31 @@ Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_shutdownWebView2Wa
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setWindowsDisplaySleepInhibited(JNIEnv *, jobject, jboolean inhibited) {
     return setDisplaySleepInhibited(inhibited == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
+}
+
+void setWindowsMediaMetadataForPlayer(
+    const std::shared_ptr<WindowsMpvWebPlayer> &player,
+    const std::string &title,
+    const std::string &subtitle
+) {
+    if (!player) return;
+    HWND target = player->containerHwnd ? player->containerHwnd : player->hostHwnd;
+    player->smtcSession.ensureForWindow(target);
+    (void)title;
+    (void)subtitle;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setWindowsMediaMetadata(
+    JNIEnv *env,
+    jobject,
+    jlong handle,
+    jstring title,
+    jstring subtitle
+) {
+    auto player = playerFromHandle(handle);
+    if (!player) return;
+    setWindowsMediaMetadataForPlayer(player, jstringToUtf8(env, title), jstringToUtf8(env, subtitle));
 }
 
 extern "C" JNIEXPORT void JNICALL
