@@ -1,0 +1,69 @@
+name: Windows SMTC Test Build
+
+on:
+  workflow_dispatch:
+
+jobs:
+  windows-smtc:
+    name: Windows x64 (SMTC Test)
+    runs-on: windows-2022
+    env:
+      WEBVIEW2_VERSION: 1.0.4078.44
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+        with:
+          lfs: true
+
+      - name: Verify Windows runtime
+        shell: bash
+        run: |
+          runtime_path="composeApp/src/desktopMain/native/windows/runtime/libmpv-2.dll"
+          if [[ ! -f "${runtime_path}" ]]; then
+            echo "Missing bundled Windows libmpv runtime." >&2
+            exit 1
+          fi
+
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Write dummy local.properties for test build
+        shell: bash
+        run: |
+          cat > local.properties <<'EOF'
+          NUVIO_SUPABASE_URL=https://example.supabase.co
+          NUVIO_SUPABASE_ANON_KEY=test-anon-key
+          TRAKT_CLIENT_ID=test-trakt-id
+          TRAKT_CLIENT_SECRET=test-trakt-secret
+          MDBLIST_CLIENT_ID=test-mdblist-id
+          EOF
+
+      - name: Install WebView2 SDK
+        shell: pwsh
+        run: |
+          nuget install Microsoft.Web.WebView2 `
+            -Version $env:WEBVIEW2_VERSION `
+            -OutputDirectory "$env:RUNNER_TEMP\nuget" `
+            -DirectDownload `
+            -NonInteractive `
+            -NoCache
+
+      - name: Build MSI
+        shell: pwsh
+        run: |
+          .\gradlew.bat :composeApp:packageReleaseMsi --console=plain
+
+      - name: Upload MSI artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: nuvio-desktop-windows-smtc-test
+          path: composeApp/build/compose/release-msis/*.msi
+          if-no-files-found: error
+          retention-days: 7
