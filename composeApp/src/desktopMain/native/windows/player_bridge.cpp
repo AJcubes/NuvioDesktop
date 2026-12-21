@@ -2628,6 +2628,18 @@ private:
     }
 };
 
+inline void setWindowsMediaMetadataForPlayer(
+    const std::shared_ptr<WindowsMpvWebPlayer> &player,
+    const std::string &title,
+    const std::string &subtitle
+) {
+    if (!player) return;
+    HWND target = player->containerHwnd ? player->containerHwnd : player->hostHwnd;
+    player->smtcSession.ensureForWindow(target);
+    (void)title;
+    (void)subtitle;
+}
+
 LRESULT CALLBACK messageWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == WM_NCCREATE) {
         auto *create = reinterpret_cast<CREATESTRUCTW *>(lParam);
@@ -2806,18 +2818,6 @@ Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setWindowsDisplayS
     return setDisplaySleepInhibited(inhibited == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
 }
 
-void setWindowsMediaMetadataForPlayer(
-    const std::shared_ptr<WindowsMpvWebPlayer> &player,
-    const std::string &title,
-    const std::string &subtitle
-) {
-    if (!player) return;
-    HWND target = player->containerHwnd ? player->containerHwnd : player->hostHwnd;
-    player->smtcSession.ensureForWindow(target);
-    (void)title;
-    (void)subtitle;
-}
-
 extern "C" JNIEXPORT void JNICALL
 Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setWindowsMediaMetadata(
     JNIEnv *env,
@@ -2828,7 +2828,9 @@ Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setWindowsMediaMet
 ) {
     auto player = playerFromHandle(handle);
     if (!player) return;
-    setWindowsMediaMetadataForPlayer(player, jstringToUtf8(env, title), jstringToUtf8(env, subtitle));
+    std::string titleText = jstringToUtf8(env, title);
+    std::string subtitleText = jstringToUtf8(env, subtitle);
+    setWindowsMediaMetadataForPlayer(player, titleText, subtitleText);
 }
 
 extern "C" JNIEXPORT void JNICALL
