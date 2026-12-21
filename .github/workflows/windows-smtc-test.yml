@@ -58,7 +58,12 @@ jobs:
       - name: Build MSI
         shell: pwsh
         run: |
-          .\gradlew.bat :composeApp:packageReleaseMsi --console=plain
+          $wv2Dir = Join-Path $env:RUNNER_TEMP "nuget\Microsoft.Web.WebView2.$env:WEBVIEW2_VERSION"
+          $mpvDir = (Resolve-Path "composeApp\src\desktopMain\native\windows\runtime").Path
+          .\gradlew.bat :composeApp:packageReleaseMsi `
+            "-Pnuvio.webview2.dir=$wv2Dir" `
+            "-Pnuvio.windows.libmpv.runtimeDir=$mpvDir" `
+            --console=plain
 
       - name: Upload MSI artifact
         uses: actions/upload-artifact@v7
