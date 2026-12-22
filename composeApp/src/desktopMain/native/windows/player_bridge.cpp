@@ -160,6 +160,12 @@ struct NuvioSmtcSession {
 
         HMODULE mod = LoadLibraryW(L"combase.dll");
         if (!mod) return;
+        using RoInitializeFn = HRESULT(__stdcall *)(int);
+        auto roInit = reinterpret_cast<RoInitializeFn>(GetProcAddress(mod, "RoInitialize"));
+        HRESULT hrInit = S_OK;
+        if (roInit) {
+            hrInit = roInit(1); // RO_INIT_MULTITHREADED
+        }
         auto roGetFactory = reinterpret_cast<RoGetActivationFactoryFn>(
             GetProcAddress(mod, "RoGetActivationFactory")
         );
@@ -169,16 +175,39 @@ struct NuvioSmtcSession {
         static const GUID kInteropIid = {
             0xC0AB7700, 0x2174, 0x447D, {0xB1, 0x9E, 0x06, 0x97, 0x2C, 0x6E, 0x7F, 0xF2}
         };
+        static const GUID kActivationFactoryIid = {
+            0x00000035, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}
+        };
         NuvioHString classId(L"Windows.Media.SystemMediaTransportControls");
-        if (!classId.handle) return;
+        if (!classId.handle) {
+            OutputDebugStringW(L"[NuvioSmtc] NuvioHString null\n");
+            return;
+        }
 
         void *interop = nullptr;
         HRESULT hrFactory = roGetFactory(classId.handle, kInteropIid, &interop);
         if (FAILED(hrFactory) || !interop) {
-            wchar_t buf[160];
-            swprintf_s(buf, L"[NuvioSmtc] RoGetActivationFactory failed hr=0x%08X\n", static_cast<unsigned>(hrFactory));
+            void *factory = nullptr;
+            HRESULT hrAct = roGetFactory(classId.handle, kActivationFactoryIid, &factory);
+            HRESULT hrQi = E_FAIL;
+            if (SUCCEEDED(hrAct) && factory) {
+                auto fVtbl = *reinterpret_cast<void ***>(factory);
+                using QiFn = HRESULT(__stdcall *)(void *, const GUID &, void **);
+                hrQi = reinterpret_cast<QiFn>(fVtbl[0])(factory, kInteropIid, &interop);
+                auto fRel = reinterpret_cast<ULONG(__stdcall *)(void *)>(fVtbl[2]);
+                fRel(factory);
+            }
+            wchar_t buf[240];
+            swprintf_s(
+                buf,
+                L"[NuvioSmtc] RoGetActivationFactory hr=0x%08X init=0x%08X act=0x%08X qi=0x%08X\n",
+                static_cast<unsigned>(hrFactory),
+                static_cast<unsigned>(hrInit),
+                static_cast<unsigned>(hrAct),
+                static_cast<unsigned>(hrQi)
+            );
             OutputDebugStringW(buf);
-            return;
+            if (FAILED(hrQi) || !interop) return;
         }
 
         // vtable[6] of IInspectable-derived ISMTInterop is GetForWindow(HWND, REFIID, void**)
