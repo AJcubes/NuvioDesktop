@@ -55,6 +55,16 @@ jobs:
             -NonInteractive `
             -NoCache
 
+      - name: Probe Windows SDK SMTC GUIDs
+        shell: pwsh
+        run: |
+          $inc = "C:\Program Files (x86)\Windows Kits\10\Include"
+          Get-ChildItem -Path $inc -Recurse -Filter "systemmediatransportcontrolsinterop.h" -ErrorAction SilentlyContinue |
+            Select-String -Pattern "ISystemMediaTransportControlsInterop|MIDL_INTERFACE|EXTERN_C" -Context 1,3
+          Get-ChildItem -Path $inc -Recurse -Filter "windows.media.h" -ErrorAction SilentlyContinue |
+            Select-String -Pattern "IID_ISystemMediaTransportControls|SystemMediaTransportControls" -Context 0,3 |
+            Select-Object -First 60
+
       - name: Build MSI
         shell: pwsh
         run: |
