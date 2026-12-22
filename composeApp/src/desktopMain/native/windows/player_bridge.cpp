@@ -148,6 +148,7 @@ struct NuvioSmtcSession {
     void *smtcInterop = nullptr;
     void *smtc = nullptr;
     HWND boundWindow = nullptr;
+    HWND failedWindow = nullptr;
     bool initialized = false;
 
     void ensureForWindow(HWND hwnd) {
@@ -155,6 +156,7 @@ struct NuvioSmtcSession {
         HWND root = GetAncestor(hwnd, GA_ROOT);
         if (!root) root = hwnd;
         if (initialized && boundWindow == root) return;
+        if (failedWindow == root) return;
         release();
         boundWindow = root;
 
@@ -171,9 +173,9 @@ struct NuvioSmtcSession {
         );
         if (!roGetFactory) return;
 
-        // IID_ISystemMediaTransportControlsInterop = {C0AB7700-2174-447D-B19E-06972C6E7FF2}
+        // IID_ISystemMediaTransportControlsInterop = {DDB0472D-C911-4A1F-86D9-DC3D71A95F5A}
         static const GUID kInteropIid = {
-            0xC0AB7700, 0x2174, 0x447D, {0xB1, 0x9E, 0x06, 0x97, 0x2C, 0x6E, 0x7F, 0xF2}
+            0xDDB0472D, 0xC911, 0x4A1F, {0x86, 0xD9, 0xDC, 0x3D, 0x71, 0xA9, 0x5F, 0x5A}
         };
         static const GUID kActivationFactoryIid = {
             0x00000035, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}
@@ -207,7 +209,10 @@ struct NuvioSmtcSession {
                 static_cast<unsigned>(hrQi)
             );
             OutputDebugStringW(buf);
-            if (FAILED(hrQi) || !interop) return;
+            if (FAILED(hrQi) || !interop) {
+                failedWindow = root;
+                return;
+            }
         }
 
         // vtable[6] of IInspectable-derived ISMTInterop is GetForWindow(HWND, REFIID, void**)
@@ -233,6 +238,7 @@ struct NuvioSmtcSession {
             wchar_t buf[160];
             swprintf_s(buf, L"[NuvioSmtc] GetForWindow failed root=0x%p hr=0x%08X\n", root, static_cast<unsigned>(hrGet));
             OutputDebugStringW(buf);
+            failedWindow = root;
             auto iunkVtbl = *reinterpret_cast<void ***>(interop);
             reinterpret_cast<ULONG(__stdcall *)(void *)>(iunkVtbl[2])(interop);
         }
